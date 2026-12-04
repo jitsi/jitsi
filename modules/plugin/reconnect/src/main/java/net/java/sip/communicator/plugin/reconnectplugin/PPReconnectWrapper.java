@@ -135,13 +135,25 @@ public class PPReconnectWrapper
         if (!(evt.getSource() instanceof ProtocolProviderService)
             || !(state.equals(RegistrationState.REGISTERED)
             || state.equals(RegistrationState.UNREGISTERED)
-            || state.equals(RegistrationState.CONNECTION_FAILED)))
+            || state.equals(RegistrationState.CONNECTION_FAILED)
+            || state.equals(RegistrationState.REGISTERING)))
             return;
 
         ProtocolProviderService pp = (ProtocolProviderService) evt.getSource();
 
         synchronized(localStateMutex)
         {
+            // Only record that a registration attempt started, so that a
+            // connection failed coming after it is not dropped as a
+            // duplicate of the connection failed which scheduled the attempt.
+            // Nothing else to do for this state, and we must not touch
+            // reconnectOnNextUnregisteredDelay here.
+            if (state.equals(RegistrationState.REGISTERING))
+            {
+                this.localState = state;
+                return;
+            }
+
             // state is already handled, nothing to do
             if (state.equals(localState))
             {
@@ -278,13 +290,15 @@ public class PPReconnectWrapper
 
     /**
      * Creates and schedules new reconnect task if such is not already created.
+     * A task which has already run is replaced, it is kept only so its delay
+     * can be doubled for the next attempt.
      * @param delay the delay to use.
      */
     private void createReconnect(long delay)
     {
         synchronized(reconnectTaskMutex)
         {
-            if (this.currentReconnect == null)
+            if (this.currentReconnect == null || this.currentReconnect.started)
             {
                 this.currentReconnect
                     = scheduleReconnectIfNeeded(delay, this.provider);
@@ -439,11 +453,19 @@ public class PPReconnectWrapper
         long delay;
 
         /**
+         * Whether the task has started running. A started task no longer
+         * blocks scheduling a new one.
+         */
+        volatile boolean started = false;
+
+        /**
          * Reconnects the provider.
          */
         @Override
         public void run()
         {
+            started = true;
+
             try
             {
                 if (logger.isInfoEnabled())
