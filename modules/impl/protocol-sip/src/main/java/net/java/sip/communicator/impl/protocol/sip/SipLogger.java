@@ -24,6 +24,7 @@ import gov.nist.javax.sip.message.*;
 import java.io.*;
 import java.net.*;
 import java.util.*;
+import java.util.concurrent.*;
 
 import javax.sip.*;
 
@@ -57,6 +58,11 @@ public class SipLogger
      * Whether to trigger register when a log message about closed TLS is received.
      */
     private Boolean registerOnTLSClose = null;
+
+    /**
+     * The providers for which a re-register triggered by a closed TLS socket is running.
+     */
+    private static final Set<ProtocolProviderService> tlsCloseReRegistering = ConcurrentHashMap.newKeySet();
 
     /*
      * Implementation of StackLogger
@@ -152,6 +158,24 @@ public class SipLogger
                     && pps.getAccountID().getAccountPropertyString(ProtocolProviderFactory.PREFERRED_TRANSPORT)
                     .equals("TLS"))
                 {
+                    // Only a registered provider can be left registered on our side while the server dropped it.
+                    // Registering, unregistering or failed providers are already handled by their own
+                    // registration flow and the reconnect plugin. A second register started from here while one is
+                    // in progress makes them stop the shared sip stack under each other.
+                    RegistrationState state = pps.getRegistrationState();
+                    if (!RegistrationState.REGISTERED.equals(state))
+                    {
+                        logger.info("TLS socket close - not re-registering, provider is " + state + ":" + pps);
+                        continue;
+                    }
+
+                    // Several log lines are printed for one socket close, start a single re-register for them.
+                    if (!tlsCloseReRegistering.add(pps))
+                    {
+                        logger.info("TLS socket close - re-register already in progress:" + pps);
+                        continue;
+                    }
+
                     logger.info("TLS socket close - re-registering:" + pps);
                     new Thread(() ->
                     {
@@ -167,6 +191,10 @@ public class SipLogger
                         catch(OperationFailedException e)
                         {
                             logger.error("Error registering on TLS socket closed:", e);
+                        }
+                        finally
+                        {
+                            tlsCloseReRegistering.remove(pps);
                         }
                     }, "TLS socket close runnable").start();
                 }
